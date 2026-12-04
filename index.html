@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Deriv Volatility Market Analyzer V80</title>
+<title>Deriv Volatility Market Analyzer V85</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#07111f;color:#eef6ff;font-family:Arial,sans-serif}
@@ -50,6 +50,23 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .matches-freq-item span{font-size:11px;color:#93a9bd}
 .matches-evidence{margin-top:10px;line-height:1.6;color:#c9d8e8}
 @media(max-width:600px){.matches-freq{grid-template-columns:repeat(5,minmax(45px,1fr))}}
+.inout-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.inout-heading .small{margin-top:5px;line-height:1.5}
+.inout-summary{margin-top:12px;line-height:1.6;color:#c9d8e8}
+.inout-currency-row{margin-top:12px;padding:12px;border:1px solid #29415f;border-radius:12px;background:#0b1727}
+.inout-currency-row label{display:block;font-size:12px;font-weight:800;margin-bottom:7px;color:#cfe6f7}
+.inout-currency-row input{width:100%;padding:11px 12px;border-radius:9px;border:1px solid #405774;background:#091525;color:#fff;font-size:15px}
+.inout-currency-row .small{margin-top:7px;line-height:1.45;color:#93a9bd}
+.inout-state-good{color:#39f2af!important}.inout-state-wait{color:#ffcc66!important}
+
+.inout-table-wrap{overflow:auto;margin-top:12px;border:1px solid #29415f;border-radius:12px}
+.inout-table{width:100%;border-collapse:collapse;min-width:720px;font-size:12px}
+.inout-table th,.inout-table td{padding:10px 9px;border-bottom:1px solid #21354e;text-align:left;white-space:nowrap}
+.inout-table th{background:#0b1727;color:#bfe7ff;position:sticky;top:0}
+.inout-table td:first-child{font-weight:800}
+.inout-state-good{color:#39f2af;font-weight:800}
+.inout-state-wait{color:#ffcc66;font-weight:800}
+.inout-footnote{margin-top:10px;line-height:1.5}
 
 /* V80 dashboard presentation: live candles, digit activity, strategy tiles and model history. */
 .sr-only-field{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0,0,0,0)!important;white-space:nowrap!important;border:0!important}
@@ -219,6 +236,31 @@ button:disabled{opacity:.45;cursor:not-allowed}
     <div class="note">This is a statistical analysis tool, not a guarantee of the next contract outcome.</div>
   </div>
 
+  <section class="card inout-card" id="inOutAnalyzerPanel" aria-label="In/Out contract analyzer">
+    <div class="inout-heading">
+      <div>
+        <h3 style="margin:0">↔ In/Out Analyzer</h3>
+        <div class="small">Compares all four In/Out contracts across every available live Volatility market, then selects one overall historical candidate.</div>
+      </div>
+      <span class="badge">Automatic duration selection</span>
+    </div>
+    <div class="inout-currency-row">
+      <label for="inOutCurrency">Deriv account currency (needed for live barrier validation)</label>
+      <input id="inOutCurrency" type="text" inputmode="text" maxlength="20" autocomplete="off" spellcheck="false" value="USD" placeholder="Enter exact account currency, e.g. USD or ZAR">
+      <div class="small">USD is prefilled because your demo account is denominated in USD. Change it only when testing an account with a different currency. The analyzer validates each barrier and quote through Deriv's standard WebSocket v3 proposal API; it never buys contracts.</div>
+    </div>
+    <button id="inOutAnalyzeBtn" type="button">Analyze All Four In/Out Contracts</button>
+    <div id="inOutStatus" class="status" aria-live="polite">Connect to Deriv to compare available Volatility markets.</div>
+    <div id="inOutSummary" class="inout-summary small">No In/Out analysis has been run yet.</div>
+    <div class="inout-table-wrap">
+      <table class="inout-table">
+        <thead><tr><th>Market</th><th>Contract</th><th>Holdout win rate</th><th>Test count</th><th>Duration</th><th>Proposed / accepted offsets</th><th>Proposal / estimated EV</th><th>Status</th></tr></thead>
+        <tbody id="inOutResultsBody"><tr><td colspan="8" class="small">Waiting for cross-market analysis…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="small inout-footnote">Matched historical replay plus optional live proposal comparison. Expected value is an estimate from historical outcomes and current quoted payout, not a guarantee. The module never purchases contracts.</div>
+  </section>
+
   <div class="card scanner-card">
     <h3 style="margin-top:0">🔎 Live Volatility Scanner</h3>
     <div id="scannerStatus" class="status">Connect to Deriv to start continuous Volatility-market scanning.</div>
@@ -273,6 +315,18 @@ const SCANNER_HISTORY_COUNT = 1000;
 const SCANNER_MAX_TICKS = 2000;
 const scannerStreams = new Map();
 const scannerHistoryReqs = new Map();
+// V85 In/Out module: independent request tracking; it does not use or alter other strategy state.
+const inOutContractRequests = new Map();
+const inOutRequestTimers = new Map();
+const inOutProposalRequests = new Map(); // reserved for the existing public Options socket
+const inOutProposalTimers = new Map();
+// The In/Out module separately validates candidate barriers through Deriv's
+// standard WebSocket v3 proposal endpoint, matching the protocol used by Deriv Bot.
+const inOutLegacyProposalRequests = new Map();
+const inOutLegacyProposalTimers = new Map();
+const INOUT_LEGACY_PROPOSAL_URL = 'wss://ws.derivws.com/websockets/v3?app_id=1089'; // Deriv's documented test app ID
+let inOutLegacyProposalSocket = null;
+let inOutRunToken = 0;
 let scannerSubscribedSymbols = [];
 let scannerRenderTimer = null;
 let scannerLastRender = 0;
@@ -334,6 +388,7 @@ function digitOfQuote(q, pipSize, integerIsDigitCount=false){
 function showFinal(result, detail, reason=''){
   $('result').textContent = result;
   $('details').innerHTML = detail;
+  $('details').setAttribute('aria-hidden', detail ? 'false' : 'true');
   const waitEl=$('waitReason');
   if(waitEl){
     const fallback=(result==='WAIT'&&detail)?String(detail).replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim():'';
@@ -500,7 +555,37 @@ function openPublicSocket({reconnect=false}={}){
     }
 
     if(msg.error){
+      const inOutProposalRequest=inOutProposalRequests.get(Number(msg.req_id));
+      if(inOutProposalRequest){
+        inOutProposalRequests.delete(Number(msg.req_id));
+        clearInOutProposalTimer(Number(msg.req_id));
+        finishInOutProposal(inOutProposalRequest,null,msg.error.message || 'Deriv could not return a proposal quote.');
+        return;
+      }
+      const inOutRequest=inOutContractRequests.get(Number(msg.req_id));
+      if(inOutRequest){
+        inOutContractRequests.delete(Number(msg.req_id));
+        clearInOutRequestTimer(Number(msg.req_id));
+        finishInOutRequestError(inOutRequest, msg.error.message || 'Deriv could not return contract details.');
+        return;
+      }
       handleApiError(msg);
+      return;
+    }
+
+    if(msg.msg_type === 'proposal' && inOutProposalRequests.has(Number(msg.req_id))){
+      const inOutProposalRequest=inOutProposalRequests.get(Number(msg.req_id));
+      inOutProposalRequests.delete(Number(msg.req_id));
+      clearInOutProposalTimer(Number(msg.req_id));
+      finishInOutProposal(inOutProposalRequest,msg.proposal||null,null);
+      return;
+    }
+
+    if(msg.msg_type === 'contracts_for' && inOutContractRequests.has(Number(msg.req_id))){
+      const inOutRequest=inOutContractRequests.get(Number(msg.req_id));
+      inOutContractRequests.delete(Number(msg.req_id));
+      clearInOutRequestTimer(Number(msg.req_id));
+      handleInOutContractsResponse(msg, inOutRequest);
       return;
     }
 
@@ -591,7 +676,6 @@ function openPublicSocket({reconnect=false}={}){
     ws = null;
     $('connectBtn').textContent = '🔌 Connect to Deriv';
     $('analyzeBtn').disabled = true;
-
     const code = event?.code ?? 0;
     const reason = event?.reason ? ` — ${event.reason}` : '';
 
@@ -610,6 +694,7 @@ function openPublicSocket({reconnect=false}={}){
 }
 
 function closePublicSocket(){
+  cancelInOutRequests('Disconnected from Deriv. In/Out analysis was cancelled.');
   shouldReconnect = false;
   cancelReconnect();
   currentConnectionAttempt += 1;
@@ -4088,13 +4173,692 @@ function runAnalysis(options={}){
   registerSignal(trace,data,result);
 }
 $('analyzeBtn').addEventListener('click',()=>runAnalysis());
+
+// V85: balanced cross-market In/Out analyzer with repaired script startup. This module reads existing live ticks and Deriv
+// contracts_for metadata, runs its own walk-forward replay, and writes only to the
+// existing single FINAL RESULT box. It never changes the selected legacy strategy,
+// its AI worker, its thresholds, calibration, tracker, or scanner.
+const INOUT_CONTRACTS = Object.freeze([
+  {key:'stays-between',label:'STAYS BETWEEN',contractType:'RANGE',kind:'path-inside'},
+  {key:'goes-outside',label:'GOES OUTSIDE',contractType:'UPORDOWN',kind:'path-outside'},
+  {key:'ends-between',label:'ENDS BETWEEN',contractType:'EXPIRYRANGE',kind:'expiry-inside'},
+  {key:'ends-outside',label:'ENDS OUTSIDE',contractType:'EXPIRYMISS',kind:'expiry-outside'}
+]);
+const INOUT_DURATION_CANDIDATES_SECONDS = Object.freeze([15,30,45,60,90,120,180]);
+const INOUT_BARRIER_FACTORS = Object.freeze([2.25,3,3.75,4.5]);
+const INOUT_TRAIN_SHARE = 0.65;
+const INOUT_LOOKBACK_TICKS = 35;
+const INOUT_MIN_HISTORY_TICKS = 100;
+const INOUT_MIN_TRAIN_OUTCOMES = 2;
+const INOUT_MIN_TEST_OUTCOMES = 2;
+// Barrier recovery is limited to the isolated In/Out proposal path. It never changes
+// the other strategy engines or sends a purchase request.
+const INOUT_PROPOSAL_MAX_BARRIER_RETRIES = 7;
+const INOUT_PROPOSAL_BARRIER_GROWTH = 1.6;
+
+function inOutSetStatus(message){
+  const el=$('inOutStatus');
+  if(el)el.textContent=String(message||'');
+}
+function clearInOutRequestTimer(reqId){
+  const timer=inOutRequestTimers.get(Number(reqId));
+  if(timer)clearTimeout(timer);
+  inOutRequestTimers.delete(Number(reqId));
+}
+function clearInOutProposalTimer(reqId){
+  const timer=inOutProposalTimers.get(Number(reqId));
+  if(timer)clearTimeout(timer);
+  inOutProposalTimers.delete(Number(reqId));
+}
+function cancelInOutRequests(reason){
+  for(const reqId of inOutContractRequests.keys())clearInOutRequestTimer(reqId);
+  for(const reqId of inOutProposalRequests.keys())clearInOutProposalTimer(reqId);
+  for(const reqId of inOutLegacyProposalRequests.keys()){
+    const timer=inOutLegacyProposalTimers.get(Number(reqId));if(timer)clearTimeout(timer);
+    inOutLegacyProposalTimers.delete(Number(reqId));
+  }
+  inOutContractRequests.clear();
+  inOutProposalRequests.clear();
+  inOutLegacyProposalRequests.clear();
+  if(inOutLegacyProposalSocket){
+    const oldSocket=inOutLegacyProposalSocket;inOutLegacyProposalSocket=null;
+    try{oldSocket.onopen=oldSocket.onmessage=oldSocket.onerror=oldSocket.onclose=null;oldSocket.close(1000,'In/Out validation cancelled');}catch{}
+  }
+  if(window.__inOutCrossMarketRun)window.__inOutCrossMarketRun.cancelled=true;
+  window.__inOutCrossMarketRun=null;
+  inOutSetButtonBusy(false);
+  if(reason)inOutSetStatus(reason);
+}
+function inOutSetButtonBusy(busy){
+  const btn=$('inOutAnalyzeBtn');
+  if(!btn)return;
+  btn.disabled=!!busy;
+  btn.textContent=busy?'Comparing contracts and validating proposals…':'Analyze All Four In/Out Contracts';
+}
+function inOutParseDurationSeconds(value){
+  const raw=String(value??'').trim().toLowerCase();
+  const m=raw.match(/^(\d+(?:\.\d+)?)(s|m|h|d)$/);
+  if(!m)return null;
+  const n=Number(m[1]);
+  const multiplier={s:1,m:60,h:3600,d:86400}[m[2]];
+  return Number.isFinite(n)&&n>0?n*multiplier:null;
+}
+function inOutFormatDuration(seconds){
+  const n=Number(seconds);
+  if(!Number.isFinite(n))return '—';
+  if(n%60===0)return `${n/60} min`;
+  return `${n} sec`;
+}
+function inOutQuotePrecision(market){
+  const d=decimalPlacesFromPipSize(market?.pipSize,true);
+  return Number.isInteger(d)&&d>=0&&d<=12?d:2;
+}
+function inOutTickScale(ticks,index,market){
+  const start=Math.max(1,index-INOUT_LOOKBACK_TICKS);
+  const moves=[];
+  for(let i=start;i<=index;i++){
+    const a=Number(ticks[i-1]?.quote),b=Number(ticks[i]?.quote);
+    if(Number.isFinite(a)&&Number.isFinite(b)){
+      const d=Math.abs(b-a);
+      if(d>0)moves.push(d);
+    }
+  }
+  moves.sort((a,b)=>a-b);
+  const decimals=inOutQuotePrecision(market);
+  const precisionStep=Math.pow(10,-decimals);
+  if(!moves.length)return precisionStep;
+  // Use a robust upper-middle movement rather than a single spike or zero-heavy mean.
+  const robust=moves[Math.min(moves.length-1,Math.floor((moves.length-1)*0.60))];
+  return Math.max(Number(robust)||0,precisionStep);
+}
+function inOutExpiryIndex(ticks,startIndex,durationSeconds){
+  const startEpoch=Number(ticks[startIndex]?.epoch);
+  if(!Number.isFinite(startEpoch))return -1;
+  const expiryEpoch=startEpoch+durationSeconds;
+  for(let j=startIndex+1;j<ticks.length;j++){
+    const epoch=Number(ticks[j]?.epoch);
+    if(Number.isFinite(epoch)&&epoch>=expiryEpoch)return j;
+  }
+  return -1;
+}
+function inOutOutcome(kind,ticks,startIndex,endIndex,offset){
+  const entry=Number(ticks[startIndex]?.quote);
+  const low=entry-offset,high=entry+offset;
+  const exit=Number(ticks[endIndex]?.quote);
+  if(!Number.isFinite(entry)||!Number.isFinite(exit))return false;
+  if(kind==='path-inside'){
+    for(let i=startIndex+1;i<=endIndex;i++){
+      const q=Number(ticks[i]?.quote);
+      if(!Number.isFinite(q)||q<=low||q>=high)return false;
+    }
+    return true;
+  }
+  if(kind==='path-outside'){
+    for(let i=startIndex+1;i<=endIndex;i++){
+      const q=Number(ticks[i]?.quote);
+      if(!Number.isFinite(q))return false;
+      if(q<=low||q>=high)return true;
+    }
+    return false;
+  }
+  // Ends Between/Outside use strict final-price comparisons. Equality at either
+  // barrier is a loss for both contracts, matching Deriv's published settlement rule.
+  if(kind==='expiry-inside')return exit>low&&exit<high;
+  if(kind==='expiry-outside')return exit<low||exit>high;
+  return false;
+}
+function inOutCollectSamples(ticks,kind,durationSeconds,factor,splitIndex,phase,market,fixedOffset=null){
+  const samples=[];
+  let i=phase==='train'?INOUT_LOOKBACK_TICKS:Math.max(splitIndex,INOUT_LOOKBACK_TICKS);
+  const boundary=phase==='train'?splitIndex:ticks.length;
+  while(i<boundary){
+    const endIndex=inOutExpiryIndex(ticks,i,durationSeconds);
+    if(endIndex<0)break;
+    if(phase==='train'&&endIndex>=splitIndex)break;
+    if(phase==='test'&&i<splitIndex){i=splitIndex;continue;}
+    const scale=inOutTickScale(ticks,i,market);
+    // Historical candidate search uses a movement-scaled offset. Once Deriv accepts
+    // a proposal, its exact fixed relative offset is replayed for a matched EV estimate.
+    const offset=fixedOffset!==null&&fixedOffset!==undefined&&Number.isFinite(Number(fixedOffset))
+      ? Number(fixedOffset) : scale*factor;
+    const won=inOutOutcome(kind,ticks,i,endIndex,offset);
+    samples.push({won,offset,entryIndex:i,endIndex});
+    // Non-overlapping forward windows avoid counting the same price path repeatedly.
+    i=endIndex;
+  }
+  const wins=samples.filter(x=>x.won).length;
+  return {wins,total:samples.length,rate:samples.length?wins/samples.length:0,samples};
+}
+function inOutEvaluateConfiguration(ticks,contract,durationSeconds,factor,splitIndex,market,fixedOffset=null){
+  const train=inOutCollectSamples(ticks,contract.kind,durationSeconds,factor,splitIndex,'train',market,fixedOffset);
+  const test=inOutCollectSamples(ticks,contract.kind,durationSeconds,factor,splitIndex,'test',market,fixedOffset);
+  // Allow a modest evidence base. Small samples are not hidden; they are labeled EARLY.
+  if(train.total<INOUT_MIN_TRAIN_OUTCOMES||test.total<INOUT_MIN_TEST_OUTCOMES)return null;
+  const trainSmoothed=(train.wins+1)/(train.total+2);
+  const evidenceBonus=Math.min(0.008,train.total/(train.total+24)*0.008);
+  const selectionScore=trainSmoothed+evidenceBonus;
+  return {durationSeconds,factor,train,test,trainSmoothed,testSmoothed:(test.wins+1)/(test.total+2),selectionScore};
+}
+function inOutAvailableDurations(contractMeta){
+  const min=inOutParseDurationSeconds(contractMeta?.min_contract_duration);
+  const max=inOutParseDurationSeconds(contractMeta?.max_contract_duration);
+  if(min===null||max===null||max<min)return [];
+  return INOUT_DURATION_CANDIDATES_SECONDS.filter(d=>d>=min&&d<=max);
+}
+function inOutAnalyzeOneContract(ticks,contract,contractMeta,splitIndex,market){
+  const durations=inOutAvailableDurations(contractMeta);
+  if(!durations.length)return {contract,available:true,reason:'Deriv did not return a supported duration within the tested 15–180 second range.'};
+  let best=null;
+  for(const duration of durations){
+    for(const factor of INOUT_BARRIER_FACTORS){
+      const candidate=inOutEvaluateConfiguration(ticks,contract,duration,factor,splitIndex,market);
+      if(candidate&&(!best||candidate.selectionScore>best.selectionScore||
+        (candidate.selectionScore===best.selectionScore&&candidate.train.total>best.train.total)))best=candidate;
+    }
+  }
+  if(!best)return {contract,available:true,reason:'Too few non-overlapping outcomes in the current history window.'};
+  const gap=Math.abs(best.test.rate-best.train.rate);
+  const evidence=best.test.total>=12&&best.train.total>=16?'STRONGER':
+    best.test.total>=6&&best.train.total>=8?'MODERATE':'EARLY';
+  return {contract,available:true,best,gap,evidence};
+}
+function inOutWilsonLower(wins,total,z=1.0){
+  if(!total)return 0;
+  const p=wins/total,z2=z*z,den=1+z2/total;
+  const centre=p+z2/(2*total);
+  const spread=z*Math.sqrt((p*(1-p)/total)+(z2/(4*total*total)));
+  return Math.max(0,(centre-spread)/den);
+}
+function inOutProbabilityEstimate(best){
+  const holdout=(best.test.wins+1)/(best.test.total+2);
+  const train=(best.train.wins+1)/(best.train.total+2);
+  const raw=(0.70*holdout)+(0.30*train);
+  // Pull small samples toward 50/50 so 2/2 does not look like certainty.
+  const support=best.test.total/(best.test.total+6);
+  return 0.5+(raw-0.5)*support;
+}
+function inOutHistoricalRank(row){
+  const b=row.best;
+  const p=inOutProbabilityEstimate(b);
+  const support=Math.min(1,Math.sqrt(b.test.total/12));
+  const trainSupport=Math.min(1,Math.sqrt(b.train.total/16));
+  const consistencyPenalty=0.035*Math.min(1,row.gap);
+  return (0.78*p)+(0.14*(0.5+0.5*trainSupport))+(0.08*(0.5+0.5*support))-consistencyPenalty;
+}
+function inOutClearProposalTimer(reqId){
+  const timer=inOutProposalTimers.get(Number(reqId));
+  if(timer)clearTimeout(timer);
+  inOutProposalTimers.delete(Number(reqId));
+}
+function inOutFormatMoney(value,currency){
+  const n=Number(value);
+  return Number.isFinite(n)?`${currency} ${n.toFixed(2)}`:'—';
+}
+function inOutRoundBarrierOffset(value,market,precisionOverride=null){
+  const nativePrecision=inOutQuotePrecision(market);
+  const precision=Number.isInteger(precisionOverride)?Math.max(0,Math.min(nativePrecision,precisionOverride)):nativePrecision;
+  const step=Math.pow(10,-precision);
+  const n=Number(value);
+  if(!Number.isFinite(n)||n<=0)return step;
+  // Always round away from spot. This preserves or increases the requested
+  // distance when the Bot-compatible API requires fewer decimal places.
+  const rounded=Math.ceil((n/step)-1e-9)*step;
+  return Number(rounded.toFixed(precision));
+}
+function inOutCurrentBarrierPrecision(row,market){
+  if(Number.isInteger(row?.acceptedBarrierPrecision))return row.acceptedBarrierPrecision;
+  if(Number.isInteger(row?.proposedBarrierPrecision))return row.proposedBarrierPrecision;
+  return inOutQuotePrecision(market);
+}
+function inOutCurrentBarrierOffset(row){
+  if(Number.isFinite(Number(row?.acceptedBarrierOffset))&&Number(row.acceptedBarrierOffset)>0)
+    return Number(row.acceptedBarrierOffset);
+  if(Number.isFinite(Number(row?.proposedBarrierOffset))&&Number(row.proposedBarrierOffset)>0)
+    return Number(row.proposedBarrierOffset);
+  const market=availableMarkets.find(m=>m.symbol===row.symbol)||{pipSize:null};
+  const ticks=row.ticks||[];
+  const scale=inOutTickScale(ticks,ticks.length-1,market);
+  return inOutRoundBarrierOffset(scale*row.best.factor,market);
+}
+function inOutBarrierErrorText(error){
+  if(typeof error==='string')return error;
+  if(error&&typeof error==='object'){
+    const message=String(error.message||error.code||'Deriv proposal failed.');
+    let details='';
+    try{details=error.details?` ${JSON.stringify(error.details)}`:'';}catch{}
+    return message+details;
+  }
+  return String(error||'Deriv proposal failed.');
+}
+function inOutIsBarrierPrecisionError(error){
+  const code=String(error?.code||'').toLowerCase();
+  const message=inOutBarrierErrorText(error).toLowerCase();
+  return code==='barriervalidationerror'||code==='toomanydecimalplaces'||
+    (/barrier/.test(message)&&/(decimal places|decimal place|too many decimals)/.test(message));
+}
+function inOutIsBarrierDistanceError(error){
+  const message=inOutBarrierErrorText(error).toLowerCase();
+  return message.includes('barrier')&&/(spot|pip|away|distance|minimum|at least|too close)/i.test(message);
+}
+function inOutNextBarrierOffset(request,error){
+  const row=request.row;
+  const market=availableMarkets.find(m=>m.symbol===row.symbol)||{pipSize:null};
+  const precision=Number.isInteger(request.precision)?request.precision:inOutQuotePrecision(market);
+  const step=Math.pow(10,-precision);
+  const message=inOutBarrierErrorText(error);
+  const pipMatch=message.match(/at least\s+(\d+(?:\.\d+)?)\s*pips?/i);
+  const requiredFromMessage=pipMatch?Number(pipMatch[1])*step:null;
+  const current=Number(request.offset)||inOutCurrentBarrierOffset(row);
+  const grown=current*INOUT_PROPOSAL_BARRIER_GROWTH;
+  const nextBase=Number.isFinite(requiredFromMessage)&&requiredFromMessage>current+step/2
+    ? requiredFromMessage : grown;
+  return inOutRoundBarrierOffset(Math.max(current+step,nextBase),market,precision);
+}
+function clearInOutLegacyProposalTimer(reqId){
+  const timer=inOutLegacyProposalTimers.get(Number(reqId));
+  if(timer)clearTimeout(timer);
+  inOutLegacyProposalTimers.delete(Number(reqId));
+}
+function inOutSendProposal(run,row,offset,attempt,precisionOverride=null){
+  if(!run||run.cancelled||run.runToken!==inOutRunToken)return;
+  const market=availableMarkets.find(m=>m.symbol===row.symbol)||{pipSize:null};
+  const precision=Number.isInteger(precisionOverride)?Math.max(0,Math.min(inOutQuotePrecision(market),precisionOverride)):inOutQuotePrecision(market);
+  const relativeOffset=inOutRoundBarrierOffset(offset,market,precision);
+  row.proposedBarrierOffset=relativeOffset;
+  row.proposedBarrierPrecision=precision;
+  row.barrierValidationAttempt=attempt;
+  row.quoteError='';
+  row.barrierValidationError='';
+  const reqId=nextReqId();
+  const request={runToken:run.runToken,row,offset:relativeOffset,attempt,precision};
+  inOutLegacyProposalRequests.set(reqId,request);
+  inOutLegacyProposalTimers.set(reqId,setTimeout(()=>{
+    if(!inOutLegacyProposalRequests.has(reqId))return;
+    inOutLegacyProposalRequests.delete(reqId);
+    clearInOutLegacyProposalTimer(reqId);
+    finishInOutProposal(request,null,'Legacy Deriv proposal request timed out.');
+  },12000));
+  const payload={
+    proposal:1,
+    amount:1,
+    basis:'stake',
+    contract_type:row.contract.contractType,
+    currency:run.currency,
+    underlying_symbol:row.symbol,
+    duration:row.best.durationSeconds,
+    duration_unit:'s',
+    barrier:`+${relativeOffset.toFixed(precision)}`,
+    barrier2:`-${relativeOffset.toFixed(precision)}`,
+    req_id:reqId
+  };
+  try{
+    if(!inOutLegacyProposalSocket||inOutLegacyProposalSocket.readyState!==WebSocket.OPEN)
+      throw new Error('Deriv standard WebSocket v3 validation connection is not open.');
+    inOutLegacyProposalSocket.send(JSON.stringify(payload));
+  }catch(error){
+    inOutLegacyProposalRequests.delete(reqId);
+    clearInOutLegacyProposalTimer(reqId);
+    finishInOutProposal(request,null,error?.message||String(error));
+  }
+}
+function inOutOpenLegacyProposalSocket(run,candidates){
+  let socket;
+  try{socket=new WebSocket(INOUT_LEGACY_PROPOSAL_URL);}
+  catch(error){
+    for(const row of candidates){row.quoteError=`Could not open Deriv standard WebSocket v3: ${error?.message||error}`;run.pendingProposals=Math.max(0,run.pendingProposals-1);}
+    if(run.pendingProposals===0)inOutFinalizeCrossMarketRun(run);
+    return;
+  }
+  inOutLegacyProposalSocket=socket;
+  inOutSetStatus(`Connecting to Deriv's standard WebSocket v3 to validate Bot-compatible barrier precision for ${candidates.length} candidates…`);
+  const openTimer=setTimeout(()=>{
+    if(socket.readyState===WebSocket.OPEN||run.cancelled||run.runToken!==inOutRunToken)return;
+    for(const row of candidates){
+      if(row.quote||row.quoteError)continue;
+      row.quoteError='Could not connect to Deriv standard WebSocket v3 for Bot-compatible barrier validation.';
+      run.pendingProposals=Math.max(0,run.pendingProposals-1);
+    }
+    try{socket.close();}catch{}
+    if(run.pendingProposals===0)inOutFinalizeCrossMarketRun(run);
+  },12000);
+  socket.onopen=()=>{
+    clearTimeout(openTimer);
+    if(run.cancelled||run.runToken!==inOutRunToken){try{socket.close();}catch{}return;}
+    inOutSetStatus('Standard Deriv WebSocket v3 connected. Checking exact proposal barriers, precision and payouts…');
+    for(const row of candidates)inOutSendProposal(run,row,inOutCurrentBarrierOffset(row),0);
+  };
+  socket.onmessage=event=>{
+    let message;
+    try{message=JSON.parse(event.data);}catch{return;}
+    const reqId=Number(message?.req_id);
+    const request=inOutLegacyProposalRequests.get(reqId);
+    if(!request)return;
+    inOutLegacyProposalRequests.delete(reqId);
+    clearInOutLegacyProposalTimer(reqId);
+    if(message.error)finishInOutProposal(request,null,message.error);
+    else if(message.msg_type==='proposal'&&message.proposal)finishInOutProposal(request,message.proposal,null);
+    else finishInOutProposal(request,null,'Deriv standard WebSocket v3 returned no usable proposal response.');
+  };
+  socket.onerror=()=>{
+    if(run.cancelled||run.runToken!==inOutRunToken)return;
+    inOutSetStatus('The standard Deriv WebSocket v3 proposal check reported a connection error. Pending checks will time out safely; no contracts are purchased.');
+  };
+  socket.onclose=()=>{
+    clearTimeout(openTimer);
+    if(inOutLegacyProposalSocket===socket)inOutLegacyProposalSocket=null;
+  };
+}
+function inOutRequestProposalQuotes(run,currency){
+  const candidates=run.rows.filter(row=>row.available&&row.best);
+  run.stage='quotes';
+  run.currency=currency;
+  run.pendingProposals=candidates.length;
+  run.barrierRetryCount=0;
+  if(!candidates.length){inOutFinalizeCrossMarketRun(run);return;}
+  for(const row of candidates){
+    row.initialBarrierOffset=inOutCurrentBarrierOffset(row);
+    row.acceptedBarrierOffset=null;
+    row.acceptedBarrierPrecision=null;
+    row.proposedBarrierPrecision=inOutQuotePrecision(availableMarkets.find(m=>m.symbol===row.symbol)||{pipSize:null});
+    row.barrierValidated=false;
+    row.barrierRetryCount=0;
+  }
+  inOutOpenLegacyProposalSocket(run,candidates);
+}
+function finishInOutProposal(request,proposal,error){
+  const run=window.__inOutCrossMarketRun;
+  if(!run||run.cancelled||request.runToken!==inOutRunToken||run.runToken!==request.runToken)return;
+  const row=request.row;
+  const market=availableMarkets.find(m=>m.symbol===row.symbol)||{pipSize:null};
+  const ask=Number(proposal?.ask_price);
+  const payout=Number(proposal?.payout);
+  if(error&&inOutIsBarrierPrecisionError(error)&&request.precision>0&&request.attempt<INOUT_PROPOSAL_MAX_BARRIER_RETRIES){
+    // The legacy/Bot-compatible API is authoritative for the permitted barrier
+    // precision. Retry at one fewer decimal place and round OUTWARD, never inward.
+    const nextPrecision=request.precision-1;
+    const nextOffset=inOutRoundBarrierOffset(request.offset,market,nextPrecision);
+    row.barrierRetryCount=request.attempt+1;
+    run.barrierRetryCount=(Number(run.barrierRetryCount)||0)+1;
+    inOutSetStatus(`${row.marketName} · ${row.contract.label}: standard Deriv API rejected ${request.precision} decimal places; retrying outward-rounded ±${nextOffset.toFixed(nextPrecision)} at ${nextPrecision} decimal place(s).`);
+    inOutSendProposal(run,row,nextOffset,request.attempt+1,nextPrecision);
+    return;
+  }
+  if(error&&inOutIsBarrierDistanceError(error)&&request.attempt<INOUT_PROPOSAL_MAX_BARRIER_RETRIES){
+    const nextOffset=inOutNextBarrierOffset(request,error);
+    row.barrierRetryCount=request.attempt+1;
+    run.barrierRetryCount=(Number(run.barrierRetryCount)||0)+1;
+    inOutSetStatus(`${row.marketName} · ${row.contract.label}: Deriv rejected ±${request.offset.toFixed(request.precision)} as too close; retrying at a wider distance while keeping ${request.precision} decimal place(s).`);
+    inOutSendProposal(run,row,nextOffset,request.attempt+1,request.precision);
+    return;
+  }
+  if(!error&&Number.isFinite(ask)&&ask>0&&Number.isFinite(payout)&&payout>0){
+    const splitIndex=Math.floor((row.ticks||[]).length*INOUT_TRAIN_SHARE);
+    // Re-score the exact offset accepted by the legacy/Bot-compatible proposal API.
+    const matched=inOutEvaluateConfiguration(
+      row.ticks,row.contract,row.best.durationSeconds,row.best.factor,
+      splitIndex,market,request.offset
+    );
+    if(!matched){
+      row.quoteError='Deriv accepted the barrier, but there was not enough matched history to recalculate its win estimate.';
+    }else{
+      row.best=matched;
+      row.acceptedBarrierOffset=request.offset;
+      row.acceptedBarrierPrecision=request.precision;
+      row.proposedBarrierOffset=request.offset;
+      row.proposedBarrierPrecision=request.precision;
+      row.barrierValidated=true;
+      const p=inOutProbabilityEstimate(row.best);
+      const expectedNet=(p*payout)-ask;
+      const expectedReturnPct=(expectedNet/ask)*100;
+      row.quote={currency:run.currency,askPrice:ask,payout,probability:p,expectedNet,expectedReturnPct,barrierOffset:request.offset,barrierPrecision:request.precision,validationApi:'legacy-websocket-v3'};
+    }
+  }else{
+    const errorText=inOutBarrierErrorText(error||'Deriv did not return usable ask_price and payout fields.');
+    row.quoteError=errorText;
+    if(inOutIsBarrierDistanceError(error)||inOutIsBarrierPrecisionError(error))row.barrierValidationError=errorText;
+  }
+  run.pendingProposals=Math.max(0,run.pendingProposals-1);
+  if(run.pendingProposals===0)inOutFinalizeCrossMarketRun(run);
+}
+function inOutRenderRows(rows,currency){
+  const body=$('inOutResultsBody');
+  if(!body)return;
+  const sorted=rows.slice().sort((a,b)=>{
+    const as=a.quote? a.quote.expectedReturnPct : (a.rankScore??-1);
+    const bs=b.quote? b.quote.expectedReturnPct : (b.rankScore??-1);
+    return bs-as;
+  });
+  body.innerHTML=sorted.map(row=>{
+    const market=availableMarkets.find(m=>m.symbol===row.symbol)||{pipSize:null};
+    if(!row.available){
+      return `<tr><td>${escapeHtml(row.marketName)}</td><td>${escapeHtml(row.contract.label)}</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td class="inout-state-wait">Not available</td></tr>`;
+    }
+    if(!row.best){
+      return `<tr><td>${escapeHtml(row.marketName)}</td><td>${escapeHtml(row.contract.label)}</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td class="inout-state-wait">${escapeHtml(row.reason||'Insufficient evidence')}</td></tr>`;
+    }
+    const b=row.best;
+    const offset=inOutCurrentBarrierOffset(row);
+    const precision=inOutCurrentBarrierPrecision(row,market);
+    const validationLabel=row.barrierValidated?'Legacy API accepted':
+      (row.barrierValidationError?'Legacy API rejected after retries':(currency?'Not validated':'Historical only'));
+    const offsets=`+${offset.toFixed(precision)} / −${offset.toFixed(precision)} · ${validationLabel}`;
+    let quoteText='History only · not proposal-validated';
+    if(row.quote){
+      const q=row.quote;
+      quoteText=`${inOutFormatMoney(q.askPrice,q.currency)} stake · ${inOutFormatMoney(q.payout,q.currency)} payout · EV ${q.expectedReturnPct>=0?'+':''}${q.expectedReturnPct.toFixed(1)}%`;
+    }else if(currency){
+      quoteText=row.barrierValidationError?'Barrier rejected after automatic retries':(row.quoteError?'Quote unavailable':'Quote pending');
+    }
+    const status=row.quote
+      ? (row.quote.expectedReturnPct>0?'Barrier accepted · positive estimated EV':'Barrier accepted · negative estimated EV')
+      : (row.barrierValidationError?'Barrier rejected by Deriv':`${row.evidence||'EARLY'} evidence`);
+    const statusClass=row.quote&&row.quote.expectedReturnPct>0?'inout-state-good':'inout-state-wait';
+    return `<tr><td>${escapeHtml(row.marketName)}</td><td>${escapeHtml(row.contract.label)}</td><td>${(b.test.rate*100).toFixed(1)}%</td><td>${b.test.wins}/${b.test.total}</td><td>${inOutFormatDuration(b.durationSeconds)}</td><td>${offsets}</td><td>${escapeHtml(quoteText)}</td><td class="${statusClass}">${escapeHtml(status)}</td></tr>`;
+  }).join('');
+}
+function inOutFinalizeCrossMarketRun(run){
+  if(!run||run.cancelled||run.runToken!==inOutRunToken)return;
+  inOutSetButtonBusy(false);
+  if(inOutLegacyProposalSocket){const oldSocket=inOutLegacyProposalSocket;inOutLegacyProposalSocket=null;try{oldSocket.close(1000,'In/Out proposal validation complete');}catch{}}
+  const allRows=run.rows;
+  const currency=run.currency||'';
+  const quoted=allRows.filter(x=>x.best&&x.quote);
+  const historyCandidates=allRows.filter(x=>x.best);
+  const hasQuotes=quoted.length>0;
+  let best=null;
+  // Historical rankings stay visible in the comparison table, but they are not
+  // tradeable recommendations. Only standard Deriv proposal-validated rows may
+  // be released through FINAL RESULT for testing in Deriv Bot.
+  const mode='proposal-adjusted';
+  if(hasQuotes){
+    best=quoted.sort((a,b)=>{
+      const aScore=a.quote.expectedReturnPct-(8/Math.sqrt(a.best.test.total));
+      const bScore=b.quote.expectedReturnPct-(8/Math.sqrt(b.best.test.total));
+      return bScore-aScore;
+    })[0];
+  }
+  inOutRenderRows(allRows,currency);
+  const marketsWithData=run.marketsWithData;
+  const marketCount=run.marketSymbols.length;
+  const quoteCount=quoted.length;
+  if(!best){
+    $('inOutSummary').textContent=`No Bot-compatible In/Out candidate was validated. ${historyCandidates.length} historical candidates were evaluated across ${marketsWithData}/${marketCount} markets, but Deriv returned no usable proposal quotes. Historical results remain research-only.`;
+    inOutSetStatus(`In/Out comparison complete: ${historyCandidates.length} historical candidates evaluated; 0 valid standard Deriv proposal quotes. No signal released.`);
+    showFinal('WAIT','', 'No In/Out contract passed standard Deriv proposal validation with a usable payout. Do not copy historical-only barriers into Deriv Bot. Check the account currency, market, duration and proposal response.');
+    console.warn('[Deriv In/Out Analyzer V85] No proposal-validated candidate; historical-only output suppressed.',{marketsCompared:marketsWithData,marketCount,historicalCandidates:historyCandidates.length,quoteCount});
+    return;
+  }
+  if(best){
+    const b=best.best;
+    const market=availableMarkets.find(m=>m.symbol===best.symbol)||{symbol:best.symbol,name:best.marketName,pipSize:null};
+    const offset=inOutCurrentBarrierOffset(best);
+    const precision=inOutCurrentBarrierPrecision(best,market);
+    const high=`+${offset.toFixed(precision)}`;
+    const low=`-${offset.toFixed(precision)}`;
+    const trainPct=(b.train.rate*100).toFixed(1);
+    const testPct=(b.test.rate*100).toFixed(1);
+    const signal=best.contract.label;
+    const evidence=best.evidence||'EARLY';
+    let finalTitle=mode==='proposal-adjusted'?`${market.name} · ${signal}`:`${market.name} · ${signal} · HISTORICAL ONLY`;
+    let quoteDetail='';
+    let statusDetail='';
+    if(best.quote){
+      const q=best.quote;
+      const ev=q.expectedNet;
+      const evText=`${ev>=0?'+':''}${q.currency} ${ev.toFixed(2)} per ${q.currency} 1.00 stake (${q.expectedReturnPct>=0?'+':''}${q.expectedReturnPct.toFixed(1)}%)`;
+      quoteDetail=`<strong>Live proposal:</strong> ${inOutFormatMoney(q.askPrice,q.currency)} stake · potential payout ${inOutFormatMoney(q.payout,q.currency)}<br>`+
+        `<strong>Smoothed historical win estimate:</strong> ${(q.probability*100).toFixed(1)}%<br>`+
+        `<strong>Estimated expected net:</strong> ${escapeHtml(evText)}<br>`;
+      statusDetail=q.expectedReturnPct>0
+        ?'Proposal-adjusted estimate is positive before any further costs; this is not a guarantee.'
+        :'Deriv returned a valid proposal, but the estimated expected value is negative. This is not a positive-edge signal.';
+      finalTitle=`${market.name} · ${signal}${q.expectedReturnPct>0?' · Positive estimated EV':' · Best available, negative estimated EV'}`;
+    }else{
+      statusDetail=currency
+        ?(best.barrierValidationError
+          ?'The standard Deriv WebSocket v3 proposal API rejected the tested barrier formats/distances after automatic retries. This historical fallback is not Bot-compatible validation and must not be copied into the bot.'
+          :'Standard WebSocket v3 proposal validation was unavailable; this is a historical fallback, not a Bot-compatible or payout-adjusted recommendation.')
+        :'No account currency was entered. This is a historical-only candidate; its barriers have not been checked through the standard WebSocket v3 proposal API.';
+    }
+    const barrierValidationText=best.barrierValidated
+      ? `Deriv standard WebSocket v3 accepted +${offset.toFixed(precision)} / −${offset.toFixed(precision)} at ${precision} decimal place(s) after ${best.barrierRetryCount||0} retry/retries.`
+      : 'Not validated by the standard Deriv WebSocket v3 proposal API; the displayed offsets are historical estimates only.';
+    $('inOutSummary').textContent=`Overall ${mode==='proposal-adjusted'?'proposal-adjusted':'historical-only'} selection: ${signal} on ${market.name}. Duration ${inOutFormatDuration(b.durationSeconds)}. Relative barriers +${offset.toFixed(precision)} / −${offset.toFixed(precision)}. ${barrierValidationText} Holdout ${b.test.wins}/${b.test.total} (${testPct}%). Training ${b.train.wins}/${b.train.total} (${trainPct}%). Compared ${marketsWithData}/${marketCount} markets with usable history. Evidence ${evidence}. ${hasQuotes?`Valid proposal quotes: ${quoteCount}; barrier retries: ${run.barrierRetryCount||0}.`:'No usable proposal quotes.'}`;
+    inOutSetStatus(`Cross-market comparison complete. ${marketsWithData}/${marketCount} markets had usable history; ${historyCandidates.length} market/contract combinations were tested; ${quoteCount} standard WebSocket v3 proposal quotes accepted; ${run.barrierRetryCount||0} precision/distance retries used.`);
+    const finalDetails =
+      `<strong>Selected market:</strong> ${escapeHtml(market.name)}<br>`+
+      `<strong>Selected contract:</strong> ${escapeHtml(signal)}<br>`+
+      `<strong>Automatically selected duration:</strong> ${escapeHtml(inOutFormatDuration(b.durationSeconds))}<br>`+
+      `<strong>Upper barrier offset:</strong> ${escapeHtml(high)}<br>`+
+      `<strong>Lower barrier offset:</strong> ${escapeHtml(low)}<br>`+
+      `<strong>Barrier validation:</strong> ${escapeHtml(barrierValidationText)}<br>`+
+      `<strong>Holdout result:</strong> ${b.test.wins}/${b.test.total} wins (${testPct}%)<br>`+
+      `<strong>Training result:</strong> ${b.train.wins}/${b.train.total} wins (${trainPct}%)<br>`+
+      quoteDetail+
+      `<strong>Evidence level:</strong> ${escapeHtml(evidence)} (${b.test.total} holdout outcomes; early samples are provisional)<br>`+
+      `<strong>Markets compared:</strong> ${marketsWithData}/${marketCount}<br>`+
+      `<strong>Selection mode:</strong> ${mode==='proposal-adjusted'?'Live proposal-adjusted comparison':'Historical fallback only'}<br>`+
+      `<strong>Assessment:</strong> ${escapeHtml(statusDetail)}`;
+    showFinal(finalTitle,finalDetails,'');
+    console.info('[Deriv In/Out Analyzer V85]',{
+      selectedMarket:best.symbol,selectedContract:best.contract.contractType,
+      durationSeconds:b.durationSeconds,barrierOffset:offset,
+      train:b.train.rate,test:b.test.rate,testCount:b.test.total,
+      marketsCompared:marketsWithData,marketCount,quoteCount,
+      quote:best.quote||null,mode,
+      method:'matched market/contract walk-forward test; modest evidence floor; no train/holdout hard rejection; optional proposal EV; read-only'
+    });
+  }else{
+    $('inOutSummary').textContent=`No usable contract/duration combination was returned from Deriv for the available markets. Check the contract availability response and tick history.`;
+    inOutSetStatus(`Checked ${marketCount} markets. No market/contract configuration produced even the minimum two holdout and two training outcomes.`);
+    showFinal('WAIT','', 'No usable In/Out history was returned. This is a data/availability wait, not a strategy-confidence threshold.');
+  }
+}
+function inOutProcessMarketResponse(message,request){
+  const state=scannerStreams.get(request.symbol);
+  const ticks=state&&Array.isArray(state.ticks)?state.ticks.slice(-SCANNER_MAX_TICKS):[];
+  if(ticks.length<INOUT_MIN_HISTORY_TICKS)return [];
+  const available=Array.isArray(message.contracts_for?.available)?message.contracts_for.available:[];
+  const availableByType=new Map(available.map(x=>[String(x?.contract_type||'').toUpperCase(),x]));
+  const splitIndex=Math.floor(ticks.length*INOUT_TRAIN_SHARE);
+  const market=availableMarkets.find(m=>m.symbol===request.symbol)||{symbol:request.symbol,pipSize:null,name:request.symbol};
+  return INOUT_CONTRACTS.map(contract=>{
+    const metadata=availableByType.get(contract.contractType);
+    if(!metadata)return {symbol:request.symbol,marketName:market.name,contract,available:false,reason:'Not offered by Deriv for this market.'};
+    const row=inOutAnalyzeOneContract(ticks,contract,metadata,splitIndex,market);
+    row.symbol=request.symbol;
+    row.marketName=market.name;
+    row.ticks=ticks;
+    if(row.best){
+      row.eligible=true;
+      row.testWilsonLower=inOutWilsonLower(row.best.test.wins,row.best.test.total);
+      row.rankScore=inOutHistoricalRank(row);
+      row.evidence=row.best.test.total>=12&&row.best.train.total>=16?'STRONGER':
+        row.best.test.total>=6&&row.best.train.total>=8?'MODERATE':'EARLY';
+    }
+    return row;
+  });
+}
+function inOutCompleteOneMarket(request,message,error){
+  const run=window.__inOutCrossMarketRun;
+  if(!run||run.cancelled||request.runToken!==inOutRunToken||run.runToken!==request.runToken)return;
+  if(error)run.errors.push(`${request.symbol}: ${error}`);
+  else{
+    const rows=inOutProcessMarketResponse(message,request);
+    if(rows.length)run.rows.push(...rows);
+    if(rows.length)run.marketsWithData++;
+  }
+  run.pending=Math.max(0,run.pending-1);
+  if(run.pending===0){
+    const currency=String($('inOutCurrency')?.value||'').trim().toUpperCase();
+    if(currency){
+      if(!/^[A-Z0-9]{2,20}$/.test(currency)){
+        inOutSetStatus('Account currency must be a valid Deriv currency code, such as USD or ZAR. Showing historical comparison instead.');
+        inOutFinalizeCrossMarketRun(run);
+      }else{
+        inOutRequestProposalQuotes(run,currency);
+      }
+    }else{
+      inOutFinalizeCrossMarketRun(run);
+    }
+  }
+}
+function finishInOutRequestError(request,message){
+  inOutCompleteOneMarket(request,null,message);
+}
+function handleInOutContractsResponse(message,request){
+  inOutCompleteOneMarket(request,message,null);
+}
+function requestInOutAnalysis(){
+  if(!connected||!ws||ws.readyState!==WebSocket.OPEN){
+    inOutSetStatus('Connect to Deriv first. The In/Out module uses the existing public live connection.');
+    showFinal('WAIT','', 'In/Out analysis requires a live Deriv connection.');
+    return;
+  }
+  const markets=availableMarkets.filter(m=>scannerStreams.has(m.symbol));
+  if(!markets.length){inOutSetStatus('No active Volatility markets are available to compare.');return;}
+  const usable=markets.filter(m=>(scannerStreams.get(m.symbol)?.ticks?.length||0)>=INOUT_MIN_HISTORY_TICKS);
+  if(!usable.length){
+    inOutSetStatus('Collecting live history across Volatility markets. The comparison will run as soon as enough ticks are available.');
+    showFinal('WAIT','',`In/Out analysis needs at least ${INOUT_MIN_HISTORY_TICKS} ticks per market; none of the available markets has enough yet.`);
+    return;
+  }
+  cancelInOutRequests('Starting a fresh cross-market In/Out comparison.');
+  inOutRunToken++;
+  const runToken=inOutRunToken;
+  const run={runToken,marketSymbols:markets.map(m=>m.symbol),pending:usable.length,rows:[],errors:[],marketsWithData:0,cancelled:false};
+  window.__inOutCrossMarketRun=run;
+  inOutSetButtonBusy(true);
+  inOutSetStatus(`Checking all four contracts across ${usable.length} available markets with sufficient tick history…`);
+  $('inOutSummary').textContent=`Matched historical comparison across ${usable.length} markets. Each contract uses the same split and duration/barrier grid on its market.`;
+  $('inOutResultsBody').innerHTML='<tr><td colspan="8" class="small">Cross-market contract checks and matched historical replay in progress…</td></tr>';
+  for(const market of usable){
+    const reqId=nextReqId();
+    const request={symbol:market.symbol,runToken};
+    inOutContractRequests.set(reqId,request);
+    inOutRequestTimers.set(reqId,setTimeout(()=>{
+      if(!inOutContractRequests.has(reqId))return;
+      inOutContractRequests.delete(reqId);
+      clearInOutRequestTimer(reqId);
+      finishInOutRequestError(request,'Deriv contract availability request timed out.');
+    },15000));
+    try{ws.send(JSON.stringify({contracts_for:market.symbol,req_id:reqId}));}
+    catch(error){
+      inOutContractRequests.delete(reqId);
+      clearInOutRequestTimer(reqId);
+      finishInOutRequestError(request,error?.message||String(error));
+    }
+  }
+}
+$('inOutAnalyzeBtn')?.addEventListener('click',requestInOutAnalysis);
+
 // Do not auto-connect on page load. The user explicitly starts the public market-data connection.
 setConnection('Disconnected');
 setMarketStatus('Press Connect to Deriv to open the current public market-data WebSocket.');
 syncStrategyPicker();
 renderLiveDashboard();
 renderModelPerformance();
-setDiag(`Current public API endpoint: ${PUBLIC_WS_URL} • V80 dashboard visuals + V79 shared statistical AI: rolling multinomial plus 10x10/100x10 Markov digit models; purged KNN normalized-velocity vectors for tick kinematics; fixed typed-array circular buffers; 100-tick current window; independent market/strategy calibration.`);
+setDiag(`Current public API endpoint: ${PUBLIC_WS_URL} • V83 isolated cross-market In/Out module + V80 dashboard visuals + V79 shared statistical AI: rolling multinomial plus 10x10/100x10 Markov digit models; purged KNN normalized-velocity vectors for tick kinematics; fixed typed-array circular buffers; 100-tick current window; independent market/strategy calibration.`);
 
 </script>
 </body>
